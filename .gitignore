@@ -1,0 +1,18 @@
+# 运行时产物
+logs/
+*.log
+*.pid
+
+# 安装时的快捷方式备份
+*.ratebar-bak
+.backup/
+
+# 依赖（本项目零依赖，留着以防以后加）
+node_modules/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

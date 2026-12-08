@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>WorkBuddy RateBar 预览</title>
+<script>if(location.hash.indexOf('dark')>=0)document.documentElement.dataset.theme='dark';</script>
+<style>
+  :root{
+    --wb-palette-black-100:#000000d9; --wb-palette-black-70:#0000008a;
+    --wb-palette-black-50:#00000059; --wb-color-text-disabled:#0000004d;
+    --wb-color-text-primary:#000000d9; --wb-color-text-secondary:#0000008a;
+    --wb-color-text-tertiary:#00000059;
+    --bg:#f6f6f7; --card:#ffffff; --card-border:#e6e6e8; --chip:#f2f2f3;
+  }
+  html[data-theme="dark"]{
+    --wb-color-text-primary:#fff; --wb-color-text-secondary:#ffffffa6;
+    --wb-color-text-tertiary:#ffffff80; --wb-color-text-disabled:#ffffff59;
+    --bg:#1b1b1c; --card:#242526; --card-border:#333436; --chip:#2e2f31;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--wb-color-text-primary);
+    font:14px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    height:100vh;display:flex;flex-direction:column}
+  .topbar{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--card-border);
+    font-size:12px;color:var(--wb-color-text-tertiary)}
+  .topbar button{border:1px solid var(--card-border);background:var(--card);color:var(--wb-color-text-secondary);
+    border-radius:6px;padding:4px 10px;font-size:12px;cursor:pointer}
+  .topbar button:hover{color:var(--wb-color-text-primary)}
+  .stage{flex:1;display:flex;justify-content:center;align-items:flex-end;padding:0 0 8px}
+  .col{width:min(760px,92vw);display:flex;flex-direction:column;gap:14px;padding-bottom:6px}
+  .msg{background:var(--card);border:1px solid var(--card-border);border-radius:14px;padding:14px 16px;
+    font-size:13.5px;line-height:1.75;color:var(--wb-color-text-secondary);min-height:120px}
+  .composer{position:relative;background:var(--card);border:1px solid var(--card-border);border-radius:16px;
+    padding:12px 14px 8px;box-shadow:0 2px 8px rgba(0,0,0,.04)}
+  .composer textarea{width:100%;border:0;outline:0;resize:none;background:transparent;color:var(--wb-color-text-primary);
+    font:14px/1.6 inherit;height:52px}
+  .row{display:flex;align-items:center;gap:10px;margin-top:2px}
+  .plus{width:24px;height:24px;border-radius:50%;background:var(--chip);color:var(--wb-color-text-tertiary);
+    display:grid;place-items:center;font-size:16px;line-height:1}
+  .chip{background:var(--chip);color:var(--wb-color-text-secondary);border-radius:999px;padding:3px 10px;font-size:12px}
+  .spacer{flex:1}
+  .send{width:26px;height:26px;border-radius:50%;background:#111;color:#fff;display:grid;place-items:center;font-size:14px}
+  html[data-theme="dark"] .send{background:#e8e8e8;color:#1b1b1c}
+  .hint{position:relative;text-align:center;color:var(--wb-color-text-disabled);font-size:12px;
+    margin-top:6px;height:16px;pointer-events:none}
+  .note{max-width:760px;margin:0 auto;padding:10px 16px 18px;font-size:12px;color:var(--wb-color-text-tertiary);text-align:center}
+</style>
+</head>
+<body>
+<div class="topbar">
+  <strong style="color:var(--wb-color-text-secondary);font-weight:600">RateBar 预览</strong>
+  <span>— 真实调用 inject.js 渲染，不是画的示意图</span>
+  <span class="spacer" style="flex:1"></span>
+  <button onclick="simulate()">模拟一轮流式输出</button>
+  <button onclick="finish()">收尾（带 usage）</button>
+  <button onclick="document.documentElement.dataset.theme = document.documentElement.dataset.theme==='dark'?'':'dark'">切换深浅色</button>
+  <button onclick="__wbRateBar.cfg({showTokens:!__wbRateBar.cfg().showTokens,showTtft:!__wbRateBar.cfg().showTokens})">明细开关</button>
+</div>
+
+<div class="stage">
+  <div class="col">
+    <div class="msg" id="msg">速率条挂在输入框下沿、右对齐，和底部那行「内容由 AI 生成，请核实重要信息」同一条基线。<br><br>生成中它会显示 <code>42.1 tok/s · 缓存 96%</code>；一轮结束后保留上一轮数字，变淡显示。</div>
+    <div class="composer">
+      <textarea placeholder="今天你想做些什么？  @ 添加上下文，/ 调用技能与指令"></textarea>
+      <div class="row">
+        <div class="plus">+</div>
+        <div class="chip">允许完全访问</div>
+        <div class="spacer"></div>
+        <div class="chip">MiniMax-M4</div>
+        <div class="send">↑</div>
+      </div>
+    </div>
+    <div class="hint">内容由 AI 生成，请核实重要信息</div>
+  </div>
+</div>
+<div class="note">这份预览直接加载 ../inject.js：定位、解析、渲染全是真代码。点「模拟一轮流式输出」看它动起来。</div>
+
+<script src="./inject.js"></script>
+<script>
+  const WORDS = ['速率条','挂在','输入框','下沿，','右对齐，','和','底部','那行','提示','同一条','基线。','生成中','显示','实时','tok/s','与','缓存','命中率，','一轮','结束','后','保留','上一轮','数字。'];
+  let timer = null, i = 0, acc = '';
+  function chunk() {
+    if (i >= WORDS.length) { finish(); return; }
+    const t = WORDS[i++];
+    acc += t;
+    // 走的是 inject.js 的 SSE 解析路径：content_block_delta + delta.text
+    __wbRateBar.feed('data: ' + JSON.stringify({ type: 'content_block_delta', delta: { text: t } }) + '\n');
+    const box = document.getElementById('msg');
+    box.textContent = acc;
+    timer = setTimeout(chunk, 40 + Math.random() * 45);
+  }
+  function simulate() {
+    clearTimeout(timer); i = 0; acc = '';
+    document.getElementById('msg').textContent = '';
+    chunk();
+  }
+  function finish() {
+    clearTimeout(timer);
+    // 用真实字数反推 completion，数字才自洽
+    const completion = Math.max(60, Math.round(acc.length * 0.62));
+    __wbRateBar.feed('data: ' + JSON.stringify({
+      type: 'message_stop',
+      model: 'DeepSeek-V4.1-Flash',
+      usage: { prompt_tokens: 24800, completion_tokens: completion, prompt_cache_hit_tokens: 23100 }
+    }) + '\n');
+  }
+  // 自动演示一次
+  setTimeout(simulate, 700);
+</script>
+</body>
+</html>
