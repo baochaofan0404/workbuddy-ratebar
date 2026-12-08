@@ -4,9 +4,14 @@
 不改安装包、不改签名，视觉上完全借用应用自己的 design token，深浅色自动跟随。
 
 ```
-                              ● 39.7 tok/s · 缓存 93%
-                    内容由 AI 生成，请核实重要信息
+内容由 AI 生成，请核实重要信息        6.2 tok/s  缓存 87%
 ```
+
+真实运行截图（对话页，条贴在输入框卡片下沿、右对齐同一个内容列）：
+
+![真实效果](docs/real-idle.png)
+
+深浅色与长回复预览：
 
 ![浅色](docs/preview-light.png)
 ![深色](docs/preview-dark.png)
@@ -18,8 +23,8 @@
 
 | 段 | 含义 | 来源 |
 |---|---|---|
-| `39.7 tok/s` | 实时解码速率，最近 1.2s 滑动窗口；一轮结束后变成该轮精确均值 | SSE 增量 + usage |
-| `缓存 93%` | prompt 缓存命中率 = `hit / (hit + miss)` | 服务端 usage 字段 |
+| `39.7 tok/s` | 实时解码速率，最近 1.2s 滑动窗口；一轮结束后变成该轮精确均值 | 事件桥增量 + `outputTokens` |
+| `缓存 93%` | prompt 缓存命中率 = `hit / (hit + miss)` | 服务端 `prompt_cache_hit_tokens` |
 | `↑24.8k ↓386` | 本轮上行 / 下行 token（点击显示） | usage |
 | `首字 3.1s` | TTFT，从请求发出到首个 token | 时间戳相减 |
 
@@ -109,28 +114,87 @@ if (n && /^\d+$/.test(n)) {
 
 ## 四、注入与采集
 
-- **注入通道**：`GET http://127.0.0.1:9339/json/list` 枚举窗口 → WebSocket 连
-  `webSocketDebuggerUrl` → `Runtime.evaluate` 把 `inject.js` 送进渲染进程。
-- **不用** `Page.addScriptToEvaluateOnNewDocument`：那种注册跟着 target 生命周期活，
-  脚本一改就得手工 remove，重启后容易叠加历史版本。这里每 2s 巡检一次，发现窗口里没有实例就补注，
-  改 `inject.js` 直接热更。
-- **数据旁路**：`inject.js` 包一层 `window.fetch`（`EventSource` / `XMLHttpRequest` 兜底），
-  用 `response.clone()` 复制一份 SSE 流自己解析，**原请求原响应一个字节都不动**。
-  所有 hook 内部 try/catch，解析失败只会让速率条不动，不会影响聊天。
-- **速率算法**：不用「本轮累计 / 总时长」（开头会飙出假峰值），用最近 1.2s 滑动窗口；
-  拿到权威 `usage` 后再回填「字符 → token」的标定系数，让估算越来越准。
-- **缓存命中率**：只认服务端回报的 `prompt_cache_hit_tokens` 一类字段，
-  不回报就隐藏这一段，绝不瞎猜。
+**注入通道**：`GET http://127.0.0.1:9339/json/list` 枚举窗口 → WebSocket 连
+`webSocketDebuggerUrl`，然后两条腿走路：
+
+1. `Page.addScriptToEvaluateOnNewDocument` 把 `inject.js` 注册成**前置脚本**。
+   这一步是必须的：`WebSocket` 构造函数只在新文档创建那一刻才能被替换，
+   等页面加载完再注入，页面早连好的连接就抓不到了。
+   注册跟着 CDP 会话活，所以守护进程为每个窗口**保持长连接**，断了才重连。
+2. `Runtime.evaluate` 再给当前已存在的文档补一次（前置脚本只对新文档生效）。
+
+`inject.js` 里带一个 `BUILD` 指纹，由守护进程在注入时替换成源码 hash。
+源码一改指纹就变，页面里的旧实例自己让位 —— 改完不用手动升版本号、不用重启。
+
+**数据来源**（这一节踩了三个坑，写清楚免得后来人再走一遍）：
+
+桌面端的对话**不走渲染层的 HTTP 栈**。实测：
+
+- `window.fetch` 上抓不到任何对话请求（`performance.getEntriesByType('resource')` 里也只有配置和遥测）；
+- 本地确实有 WebSocket（`ws://127.0.0.1:<port>/rpc`），但帧只有 `session_challenge` /
+  `session_hello_ack` 握手，没有正文；
+- 对话流量的真实通道是 preload 通过 `contextBridge` 暴露的**事件桥**：
+
+```js
+window.__wbEventBridge((channel, payload) => { /* ... */ })
+// channel: "wb:conversation:requestUpdate" / "requestUpdateBatch" / ...
+// payload: { conversationId, chunk: { update: {...} } } 或 { updates: [...] }
+```
+
+正文帧：
+
+```js
+update = { sessionUpdate: "agent_message_chunk",
+           content: { type: "text", text: "增量文本", blocks: [...] } }
+```
+
+用量有**两套命名**，都要认：
+
+```js
+// A. 上游原始（snake_case），缓存命中率只在这里
+update._meta.usage = { prompt_cache_hit_tokens: 33408, prompt_cache_miss_tokens: 208,
+                       prompt_tokens: 33616, completion_tokens: 2 }
+
+// B. 会话统计（camelCase），挂在 patches 里
+patch.usage = { inputTokens: 33616, outputTokens: 2, contextWindow: 300000,
+                cost: { amount: 0.06, currency: "credit" },
+                details: { promptCacheHitTokens: 33408, promptCacheMissTokens: 208 } }
+```
+
+**两个必须避开的陷阱**：
+
+- 命中字段有好几个同义名，而且不同厂商的字段会**恒为 0**
+  （DeepSeek 给 `prompt_cache_hit_tokens`，而 `cache_read_input_tokens` 恒为 0）。
+  按顺序取第一个数字会拿到 0 —— 这里取同义字段的**最大值**。
+- 事件桥上还有 `promptDispatched`、`infoChange` 这类帧，里面带着**用户输入原文和会话标题**。
+  一旦让通用扫描器过一遍，用户的话就被当成模型输出计数了（我一开始速度虚高就是这么来的）。
+  所以事件桥上的帧**只认 ACP 结构**，认不出来就丢弃。
+
+**速率算法**：不用「本轮累计 / 总时长」（开头会飙出假峰值），用最近 1.2s 滑动窗口；
+拿到权威 `outputTokens` 后回填「字符 → token」的标定系数，让估算越来越准。
+
+**缓存命中率** = `hit / (hit + miss)`，且**只认服务端回报的数字**。没回报就隐藏这一段，绝不瞎猜。
+显示时向下取整（99.5% 显示 99%），避免"四舍五入成 100%"造成误解。
+
 
 ## 五、为什么看起来是原生的
 
-扒了它自己的 CSS：底部那句「内容由 AI 生成，请核实重要信息」是
-`.wb-home-route::after` + `var(--wb-color-text-disabled)` 画出来的。所以速率条：
+先扒了它自己的 CSS：底部那句「内容由 AI 生成，请核实重要信息」用的是
+`var(--wb-color-text-disabled)`，正文用 `--wb-color-text-tertiary`。所以速率条：
 
 - 颜色直接吃 `var(--wb-color-text-tertiary / -secondary / -primary)`，
-  主题一换它跟着换，不用自己判断深浅色；
-- 12px、`tabular-nums`（数字不跳宽）、行高对齐输入框下沿；
+  主题一换它跟着换。注意它的主题是切 `html` 上的 class（`light cb-light vscode-light`
+  → `dark cb-dark vscode-dark`），**不是** `prefers-color-scheme`，
+  所以上色分支要跟 class 走（见 `inject.js` 里的 `.dark` 选择器）；
+- 12px、`tabular-nums`（数字不跳宽）、与底部提示同一基线；
+- 横向右对齐**输入框卡片**的右边缘（留 4px 视觉内缩），落在内容列里而不是贴窗口边；
+- 纵向自动判断：首页输入框悬在中间 → 落到底部那一行；对话页输入框贴底 → 贴着它下沿，
+  不压输入框里的工具栏；
 - 默认纯灰、不上色，最像应用自己长出来的东西（想上色见调参）。
+
+> 曾经试过把它挂进 `.wb-home-route`，结果那个容器几乎占满整窗，
+> 量出来的矩形右下角就是窗口右下角，条贴到了屏幕最边上，和输入框完全不对齐 —— 已废弃。
+
 
 ## 六、调参
 
@@ -151,41 +215,61 @@ __wbRateBar.destroy()                  // 立刻摘掉
 ```bash
 node tools/status.mjs                  # 环境变量 / 自启 / 守护 / 端口 一把梭
 node agent.mjs --port 9339 --once      # 只注一次
-node agent.mjs --eval "document.title" # 在客户端页面里执行表达式
-node agent.mjs --eval "JSON.stringify(__wbRateBar.state)"
+node agent.mjs --eval "JSON.stringify(__wbRateBar.state)"          # 全量状态
+node agent.mjs --eval "JSON.stringify(__wbRateBar.state.diag)"     # 采集通道自检
+node tools/reload.mjs                   # 重载渲染层（改了 inject.js 后热更）
+node tools/shot-page.mjs out.png --clip x,y,w,h --scale 2          # 截图（可裁剪放大）
 ```
+
+`state.diag` 是最有用的一个：
+
+| 字段 | 含义 |
+| --- | --- |
+| `bridge` / `bridgeEvents` | 事件桥挂上没有 / 收到多少个会话帧 |
+| `lastUsage` | **最近一次采纳的用量对象**（只有键名和数值，不含文本） |
+| `updates` | 出现过的 `sessionUpdate` 类型及 content 形状 |
+| `wsUrls` / `wsMsg` | WebSocket 连接与帧数（注意：对话正文不在这里） |
+| `fetchRepatch` | `window.fetch` 被应用重新赋值了几次（守卫生效的证明） |
 
 - 日志：`logs/agent.log`、`logs/install.log`
 - **条不出现，先看 `tools/status.mjs` 最后一行**：端口没监听，说明这次启动没带上环境变量
   （多见于刚设完变量、Explorer 还没刷新），重启一次 WorkBuddy 即可。
-- **只有 tok/s 没有缓存**：这轮 SSE 没带 usage。用 `--eval` 看 `state.prompt / state.hit`，
-  按真实字段名补 `inject.js` 里的 `USAGE_RULES`。
+- **只有 tok/s 没有缓存**：`state.diag.lastUsage` 里有没有 `prompt_cache_hit_tokens`？
+  有却没显示，说明字段名没被 `findUsage` 认出来，照着实际键名往 `USAGE_RULES` 里补一条。
+  没有，就是这轮服务端确实没回报，属于正常。
+- **速率明显偏高**：看 `state.chars`。如果一轮正文只有几百字而 chars 上千，说明有非正文内容混进来了，
+  检查 `state.diag.updates` 里是不是混进了 `promptDispatched` 之类的帧。
 - **条定位不对**（composer 没认出来）：执行
-  `node agent.mjs --eval "JSON.stringify([...document.querySelectorAll('textarea,[contenteditable=true]')].map(e=>e.getBoundingClientRect().toJSON()))"`
-  看真实矩形，再调 `inject.js` 里 `locate()` 的候选选择器。
+  `node agent.mjs --eval "JSON.stringify([...document.querySelectorAll('[contenteditable=true],[role=textbox],textarea')].map(e=>e.getBoundingClientRect().toJSON()))"`
+  看真实矩形，再调 `inject.js` 里 `findComposerRect()` 的候选选择器。
 
 ## 八、边界与风险
 
 - `--remote-debugging-port` 绑在 `127.0.0.1`，但**本机任何进程都能连上去控制这个客户端**。
   这是 CDP 的固有属性，不是本项目引入的问题。介意的话：`node setup.mjs --uninstall` 彻底关掉。
-- 速率是**观测值**：优先用服务端 usage，拿不到时按字符数估算，所以流式过程中是近似，
+- 速率是**观测值**：优先用服务端 `outputTokens`，拿不到时按字符数估算，所以流式过程中是近似，
   一轮结束后会跳成精确值。
-- 依赖 WorkBuddy 的私有 DOM 与 SSE 字段名，**应用升级后可能需要跟着改**。
-  识别不到就静默不显示，不会报错弹窗。
-- 只在 Windows 上验证过（PowerShell 环境变量、`shell:startup`、`.lnk` 都是 Windows 的东西）。
+- 缓存命中率**完全依赖服务端回报**（`prompt_cache_hit_tokens` 或 `details.promptCacheHitTokens`）。
+  新会话的第一次请求通常命中为 0，这是正常的；不回报就隐藏这一段。
+- 依赖 WorkBuddy 的私有事件桥（`__wbEventBridge`）与帧字段名，
+  **应用升级后可能需要跟着改**。识别不到就静默不显示，不会报错弹窗。
+- 只在 Windows 上验证过（PowerShell 环境变量、`shell:startup` 都是 Windows 的东西）。
 
 ## 九、目录
 
 ```
 inject.js          渲染进程里跑的脚本（采集 + 渲染速率条）
-agent.mjs          CDP 注入守护（--daemon 常驻，等端口，热更脚本）
+agent.mjs          CDP 注入守护（前置脚本 + 长连接，热更脚本）
 setup.mjs          安装/卸载（环境变量 + 开机自启；--shim 兜底接管快捷方式）
 guard.vbs          登录自启入口（无窗口拉起守护）
 launch.vbs         带端口启动客户端（仅 --shim 模式用）
 preview.html       纯前端预览（不用装 WorkBuddy 也能看效果）
+tools/status.mjs   状态自检（环境变量 / 自启 / 守护 / 端口）
+tools/reload.mjs   重载渲染层（改完 inject.js 热更用）
+tools/shot-page.mjs  给当前窗口截图，支持 --clip 裁剪放大
+tools/fake-acp.mjs 极简 ACP 假服务端（按真实帧格式推流，自测整条链路）
 tools/lnk.mjs      .lnk 读写（零依赖，绕开 COM / cscript）
 tools/idl.mjs      LinkTargetIDList 构造
-tools/status.mjs   状态自检
 tools/lnk-selftest.mjs  lnk 自检（能验证「双击真的会执行」）
 tools/asar-*.js    asar 免解包检索（当初定位注入点用的）
 tools/shot.mjs     真时间无头截图 + 读页面状态

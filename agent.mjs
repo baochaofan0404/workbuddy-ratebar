@@ -20,6 +20,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -191,12 +192,53 @@ function isAppPage(t) {
 
 /* ----------------------------------------------------------------- 注入 */
 let injectSource = '';
+let VER = '1.1.0';
+let INJECT_HASH = '';
 function readInject() {
-  injectSource = fs.readFileSync(INJECT_PATH, 'utf8');
+  const src = fs.readFileSync(INJECT_PATH, 'utf8');
+  const h = crypto.createHash('sha1').update(src).digest('hex').slice(0, 12);
+  if (h !== INJECT_HASH) {
+    INJECT_HASH = h;
+    // 把构建指纹塞进源码，页面据此判断"这份代码是不是最新的"
+    injectSource = src.replaceAll('__WBRB_BUILD__', h);
+    const m = src.match(/const VERSION = '([^']+)'/);
+    if (m) VER = m[1];
+  }
   return injectSource;
 }
 
-const PROBE = '(() => { try { return (window.__wbRateBar && window.__wbRateBar.version) || ""; } catch (e) { return ""; } })()';
+// 期望的页面内实例指纹：版本 + 构建 hash
+const expected = () => VER + '#' + INJECT_HASH;
+
+const PROBE = '(() => { try { const r = window.__wbRateBar; return r ? (r.version + "#" + (r.build || "")) : ""; } catch (e) { return ""; } })()';
+
+// 持久接管一个窗口：
+//   1) Page.addScriptToEvaluateOnNewDocument 把 inject.js 送到"文档创建之前"执行
+//      —— 这是唯一能挂上 WebSocket 的时机，等页面加载完再注入就晚了；
+//   2) 当前已存在的文档再 Runtime.evaluate 补一次。
+// 连接保持不断开，否则 CDP 会话结束、注册的脚本就失效了。
+async function attach(target) {
+  if (!injectSource) readInject();
+  const cdp = new Cdp(target.webSocketDebuggerUrl);
+  await cdp.connect();
+  let regId = null;
+  let preDocError = '';
+  try {
+    await cdp.send('Page.enable', {}, 5000);
+    const r = await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: injectSource }, 15000);
+    regId = r && r.identifier;
+  } catch (e) {
+    preDocError = e.message;
+  }
+
+  const ver = await cdp.evaluate(PROBE);
+  if (ver !== expected()) {
+    await cdp.evaluate(injectSource, { returnByValue: false });
+  }
+  const after = await cdp.evaluate(PROBE);
+  if (!after) throw new Error('注入后未检测到实例（可能被 CSP 或异常打断）');
+  return { cdp, regId, ver: after, preDocError, hash: INJECT_HASH, at: Date.now() };
+}
 
 async function injectInto(target, { force = false } = {}) {
   if (!injectSource) readInject();
@@ -204,7 +246,7 @@ async function injectInto(target, { force = false } = {}) {
   await cdp.connect();
   try {
     const ver = await cdp.evaluate(PROBE);
-    if (ver === '1.0.0' && !force) return { skipped: true };
+    if (ver === expected() && !force) return { skipped: true };
     await cdp.evaluate(injectSource, { returnByValue: false });
     const after = await cdp.evaluate(PROBE);
     if (!after) throw new Error('inject 后未检测到实例（可能被 CSP 或异常打断）');
@@ -315,8 +357,10 @@ async function main() {
     process.exit(n > 0 ? 0 : 1);
   }
 
-  // 常驻：每 2s 巡检一次，页面刷新/新窗口自动补注
-  const lastState = new Map();  // targetId -> {ver, at}
+  // 常驻：为每个窗口维持一条 CDP 长连接
+  // 长连接不能断 —— Page.addScriptToEvaluateOnNewDocument 注册的脚本随会话存活，
+  // 断了页面刷新时就抓不到 WebSocket 了。
+  const conns = new Map();  // targetId -> { cdp, regId, ver, at }
   let stopping = false;
   const stop = () => { stopping = true; };
   process.on('SIGINT', stop);
@@ -331,29 +375,57 @@ async function main() {
       const targets = await listTargets();
       if (misses > 0) log('调试端口恢复，继续注入');
       misses = 0;
+
       for (const t of targets) {
-        const st = lastState.get(t.id) || { ver: '', at: 0 };
-        // 每 4s 探一次该窗口，探不到实例就补注
-        if (Date.now() - st.at < 4000) continue;
-        const cdp = new Cdp(t.webSocketDebuggerUrl);
-        try {
-          await cdp.connect();
-          const ver = await cdp.evaluate(PROBE);
-          lastState.set(t.id, { ver, at: Date.now() });
-          if (ver !== '1.0.0') {
-            readInject(); // 每次重读，改了 inject.js 直接热更
-            await cdp.evaluate(injectSource, { returnByValue: false });
-            const after = await cdp.evaluate(PROBE);
-            lastState.set(t.id, { ver: after, at: Date.now() });
-            log(after ? '已注入' : '注入后仍无实例', (t.title || '').slice(0, 24));
+        const e = conns.get(t.id);
+
+        // 1) 新窗口 / 连接已断：重新接管
+        if (!e || e.cdp.closed) {
+          try {
+            readInject();  // 每次重读，改了 inject.js 直接热更
+            const a = await attach(t);
+            conns.set(t.id, a);
+            log(`已接管 ${(t.title || '').slice(0, 24)} v${VER} 前置脚本=${a.regId ? 'ok' : 'FAIL'}` +
+              (a.preDocError ? ' (' + a.preDocError + ')' : ''));
+          } catch (err) {
+            log('接管失败', (t.title || '').slice(0, 24), err.message);
+            conns.delete(t.id);
           }
-        } catch (e) {
-          lastState.set(t.id, { ver: '', at: Date.now() });
-        } finally { cdp.close(); }
+          continue;
+        }
+
+        // 2) 活着：每 30s 探一次，页面刷新或版本不符就补注
+        if (Date.now() - e.at < 30000) continue;
+        e.at = Date.now();
+        try {
+          readInject();
+          // inject.js 改过 → 必须重建会话，让前置脚本换成新源码（否则页面刷新还在跑旧脚本）
+          if (e.hash !== INJECT_HASH) {
+            try { e.cdp.close(); } catch (_) { /* ignore */ }
+            conns.delete(t.id);
+            log('inject.js 有变更，重建注入会话');
+            continue;
+          }
+          const v = await e.cdp.evaluate(PROBE);
+          if (v !== expected()) {
+            await e.cdp.evaluate(injectSource, { returnByValue: false });
+            e.ver = await e.cdp.evaluate(PROBE);
+            log('已补注', (t.title || '').slice(0, 24), 'v' + e.ver);
+          }
+        } catch (err) {
+          try { e.cdp.close(); } catch (_) { /* ignore */ }
+          conns.delete(t.id);
+        }
       }
+
       // 清理已关闭窗口
       const alive = new Set(targets.map((t) => t.id));
-      for (const k of [...lastState.keys()]) if (!alive.has(k)) lastState.delete(k);
+      for (const k of [...conns.keys()]) {
+        if (!alive.has(k)) {
+          try { conns.get(k).cdp.close(); } catch (_) { /* ignore */ }
+          conns.delete(k);
+        }
+      }
     } catch (e) {
       // 端口不可用：可能应用关了、重启中，或者这次是没带端口的启动方式
       misses++;
@@ -369,13 +441,15 @@ async function main() {
           lastIdleLogAt = Date.now();
           log('WorkBuddy 未运行，守护继续等待');
         }
-        lastState.clear();
+        for (const [k, v] of conns) { try { v.cdp.close(); } catch (_) {} }
+        conns.clear();
       }
       await sleep(2000);
       continue;
     }
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 1500));
   }
+  for (const [, v] of conns) { try { v.cdp.close(); } catch (_) {} }
   log('退出');
 }
 

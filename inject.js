@@ -14,13 +14,16 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.1';
+  // 构建指纹：由 agent.mjs 注入时替换成源码 hash。
+  // 这样只要源码有任何改动，页面里的旧实例就会被自动替换，不用手动升版本号。
+  const BUILD = '__WBRB_BUILD__';
   const TAG = '[wb-ratebar]';
   const STORE_KEY = 'wb-ratebar:cfg';
   const CAL_KEY = 'wb-ratebar:calib';
 
-  // 同版本已注入 → 只重新挂载，不重复 hook
-  if (window.__wbRateBar && window.__wbRateBar.version === VERSION) {
+  // 同版本同构建已注入 → 只重新挂载，不重复 hook
+  if (window.__wbRateBar && window.__wbRateBar.version === VERSION && window.__wbRateBar.build === BUILD) {
     try { window.__wbRateBar.remount(); } catch (e) { /* ignore */ }
     return;
   }
@@ -112,14 +115,17 @@
     'stdout', 'stderr', 'command', 'partial_json', 'tool_input', 'tool_result'
   ]);
 
+  // ACP（WorkBuddy 桌面端实际用的协议）里的用量字段是 camelCase：
+  //   { totalTokens, inputTokens, outputTokens, thoughtTokens, cachedReadTokens, cachedWriteTokens }
+  // 注意 cachedReadTokens 的词干是 "cached"，老规则 cache[_-]?read 匹配不到，这里补上。
   const USAGE_RULES = [
     [/(^|_)prompt_tokens$|^promptTokens$/i, 'prompt'],
     [/(^|_)input_tokens$|^inputTokens$/i, 'prompt'],
     [/(^|_)completion_tokens$|^completionTokens$/i, 'completion'],
     [/(^|_)output_tokens$|^outputTokens$/i, 'completion'],
-    [/cache[_-]?read|cache[_-]?hit|cached_tokens|cachedTokens|promptCacheHitTokens/i, 'hit'],
-    [/cache[_-]?miss|promptCacheMissTokens/i, 'miss'],
-    [/cache[_-]?(write|creation)|promptCacheWrite/i, 'write']
+    [/cach(?:ed|e)[_-]?(?:read|hit)|promptCacheHitTokens|cached_tokens|cachedTokens/i, 'hit'],
+    [/cach(?:ed|e)[_-]?miss|promptCacheMissTokens/i, 'miss'],
+    [/cach(?:ed|e)[_-]?(?:write|creation)|promptCacheWrite/i, 'write']
   ];
 
   function scanPayload(obj, out, depth) {
@@ -147,6 +153,151 @@
       if (SKIP_KEYS.has(k)) continue;
       if (v && typeof v === 'object') scanPayload(v, out, depth + 1);
     }
+  }
+
+  /* ------------------------------------------------------------- ACP 解析 */
+  // WorkBuddy 桌面端的对话不走 HTTP SSE，走的是本地 WebSocket RPC（ACP / JSON-RPC 2.0）：
+  //   通知 { method:"session/update", params:{ sessionId, update:{ sessionUpdate:"agent_message_chunk",
+  //          content:{ type:"text", text:"..." } } } }
+  //   终态 { id, result:{ stopReason, usage:{ inputTokens, outputTokens, cachedReadTokens, ... } } }
+  // 工具调用的 content 绝不能算进正文，否则字数虚高、tok/s 会飙。
+  const ACP_TEXT_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk']);
+
+  function blockText(c) {
+    if (!c) return '';
+    if (typeof c === 'string') return c;
+    if (Array.isArray(c)) {
+      let s = '';
+      for (const it of c) s += blockText(it);
+      return s;
+    }
+    if (typeof c === 'object') {
+      if (typeof c.text === 'string') return c.text;
+      if (typeof c.content === 'string') return c.content;
+    }
+    return '';
+  }
+
+  // 真实链路里帧可能被包在 {type,data}/{payload} 里，所以递归找而不是死认某条路径
+  function pickUpdate(obj, depth) {
+    depth = depth || 0;
+    if (!obj || typeof obj !== 'object' || depth > 6) return null;
+    if (typeof obj.sessionUpdate === 'string') return obj;
+    for (const k of Object.keys(obj)) {
+      const v = obj[k];
+      if (v && typeof v === 'object') {
+        const r = pickUpdate(v, depth + 1);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+
+  function findUsage(obj, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 6) return null;
+    const cand = obj.usage;
+    if (cand && typeof cand === 'object' && !Array.isArray(cand)) {
+      // 判定"这是不是一个用量对象"。WorkBuddy 实际给了三套命名：
+      //   1) ACP:        inputTokens / outputTokens / cachedReadTokens
+      //   2) 统计事件:    totalTokens / contextWindow / byCategory
+      //   3) 上游原始:    prompt_cache_hit_tokens / prompt_cache_miss_tokens  ← 缓存率真正的来源
+      const keys = ['inputTokens', 'outputTokens', 'prompt_tokens', 'completion_tokens',
+        'input_tokens', 'output_tokens', 'cachedReadTokens', 'totalTokens',
+        'prompt_cache_hit_tokens', 'prompt_cache_miss_tokens', 'cache_read_input_tokens'];
+      for (const k of keys) if (typeof cand[k] === 'number') return cand;
+      if (cand.details && typeof cand.details === 'object') {
+        for (const k of ['promptCacheHitTokens', 'promptCacheMissTokens']) {
+          if (typeof cand.details[k] === 'number') return cand;
+        }
+      }
+    }
+    for (const k of Object.keys(obj)) {
+      if (k === 'usage') continue;
+      const v = obj[k];
+      if (v && typeof v === 'object') {
+        const r = findUsage(v, depth + 1);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+
+  // 缓存命中率的分母。ACP 的 inputTokens 是"输入总量"（含命中），
+  // 而 Anthropic 系的 input_tokens 是"未命中部分"，两种语义都兼容。
+  function missOf(s) {
+    if (s.miss > 0) return s.miss;
+    if (s.prompt >= s.hit) return s.prompt - s.hit;
+    return s.prompt;
+  }
+
+  // 返回 true = 这一帧已被 ACP 规则消化，不再走通用扫描
+  function consumeAcp(obj) {
+    let claimed = false;
+
+    const up = pickUpdate(obj, 0);
+    if (up) {
+      claimed = true;
+      D.acpFrames++;
+      if (ACP_TEXT_UPDATES.has(up.sessionUpdate)) {
+        const t = blockText(up.content);
+        if (t) ingestText(t);
+      } else if (up.sessionUpdate === 'tool_call' || up.sessionUpdate === 'tool_call_update') {
+        // 工具调用只表示"还在干活"，刷新活动时间，不动字符数
+        if (S.phase === 'streaming') S.lastDeltaAt = Math.max(S.lastDeltaAt, now());
+      }
+    }
+
+    const usage = findUsage(obj, 0);
+    if (usage) {
+      claimed = true;
+      D.acpFrames++;
+      const g = (...names) => {
+        for (const n of names) if (typeof usage[n] === 'number') return usage[n];
+        return undefined;
+      };
+      // 上游原始用量挂在 details 下（camelCase），顶层是 snake_case，两套都认
+      const det = (usage.details && typeof usage.details === 'object') ? usage.details : {};
+      const dg = (...names) => {
+        for (const n of names) if (typeof det[n] === 'number') return det[n];
+        return undefined;
+      };
+      const prompt = g('inputTokens', 'prompt_tokens', 'input_tokens');
+      const completion = g('outputTokens', 'completion_tokens', 'output_tokens');
+      // 命中/未命中都有好几个同义字段，且不同厂商的字段可能恒为 0
+      // （DeepSeek 会给 prompt_cache_hit_tokens，而 cache_read_input_tokens 恒 0）。
+      // 所以不能"按顺序取第一个数字"，要取同义字段里的最大值。
+      const maxOf = (names) => {
+        const vals = [];
+        for (const n of names) {
+          if (typeof usage[n] === 'number') vals.push(usage[n]);
+          if (typeof det[n] === 'number') vals.push(det[n]);
+        }
+        return vals.length ? Math.max.apply(null, vals) : undefined;
+      };
+      const hit = maxOf(['prompt_cache_hit_tokens', 'cachedReadTokens', 'cache_read_input_tokens', 'promptCacheHitTokens']);
+      const miss = maxOf(['prompt_cache_miss_tokens', 'cache_miss_input_tokens', 'promptCacheMissTokens']);
+      const write = maxOf(['cachedWriteTokens', 'cache_creation_input_tokens', 'prompt_cache_write_tokens', 'promptCacheWriteTokens']);
+      if (prompt !== undefined) S.prompt = prompt;
+      if (completion !== undefined) S.completion = completion;
+      if (hit !== undefined) S.hit = hit;
+      if (miss !== undefined) S.miss = miss;
+      if (write !== undefined) S.write = write;
+
+      // 诊断：把这次采纳的 usage 数字字段全记下来（只有键名和数值，不含文本）
+      try {
+        const nums = (o) => Object.keys(o).filter((k) => typeof o[k] === 'number').map((k) => k + '=' + o[k]).join(',');
+        D.lastUsage = nums(usage) + (Object.keys(det).length ? ' | details:' + nums(det) : '');
+      } catch (e) { /* ignore */ }
+
+      if (S.phase === 'streaming') {
+        S.lastDeltaAt = Math.max(S.lastDeltaAt, now());
+        finalizeTurn();
+      } else if (!S.last) {
+        const miss = missOf(S);
+        if (S.hit > 0 && S.hit + miss > 0) S.hitRate = S.hit / (S.hit + miss);
+      }
+    }
+    return claimed;
   }
 
   // 一轮里"新增了多少字"。兼容两种协议：增量 delta / 累积快照。
@@ -259,7 +410,37 @@
   let hooked = false;
   const origFetch = window.fetch;
   const origES = window.EventSource;
+  const origWS = window.WebSocket;
   const origXhrOpen = XMLHttpRequest.prototype.open;
+
+  // 自检计数器（诊断时能一眼看出到底挂没挂上）
+  const D = { fetchPatched: false, fetchRepatch: 0, ws: 0, wsMsg: 0, wsUrls: [], acpFrames: 0, bridge: false, bridgeEvents: 0, lastUsage: '', shapes: [], updates: [] };
+
+  // 只记"帧的结构"（键名/方法名/是否有 update 或 usage），不记内容，避免把对话文本留在诊断里
+  function noteShape(obj) {
+    try {
+      const up = pickUpdate(obj, 0);
+      if (up) {
+        if (D.updates.length < 12) {
+          const c = up.content;
+          let cs;
+          if (c === undefined || c === null) cs = 'none';
+          else if (Array.isArray(c)) cs = 'array[' + c.length + ']' + (c[0] && typeof c[0] === 'object' ? '{' + Object.keys(c[0]).join('/') + '}' : '');
+          else if (typeof c === 'object') cs = '{' + Object.keys(c).join('/') + '}';
+          else cs = typeof c;
+          const sig = up.sessionUpdate + ' content=' + cs;
+          if (D.updates.indexOf(sig) < 0) D.updates.push(sig);
+        }
+        return;
+      }
+      if (D.shapes.length >= 8) return;
+      const keys = Object.keys(obj).slice(0, 8).join(',');
+      const sig = (obj.method || obj.type || '-') + ' [' + keys + ']' +
+        ' update=' + (pickUpdate(obj, 0) ? 'y' : 'n') +
+        ' usage=' + (findUsage(obj, 0) ? 'y' : 'n');
+      if (D.shapes.indexOf(sig) < 0) D.shapes.push(sig);
+    } catch (e) { /* ignore */ }
+  }
 
   function looksStreaming(ct) {
     return /event-stream|x-ndjson|ndjson|stream|octet-stream/i.test(ct || '');
@@ -272,13 +453,75 @@
     return /\/acp|\/chat|\/conversation|\/thread|completion|generate|message|stream|\/v\d\//i.test(s);
   }
 
+  function attachWs(ws, url) {
+    D.ws++;
+    if (url && D.wsUrls.length < 8 && D.wsUrls.indexOf(url) < 0) D.wsUrls.push(url);
+    try {
+      ws.addEventListener('message', (ev) => {
+        D.wsMsg++;
+        try { handleWsData(ev.data); } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  // WS 帧可能是单个 JSON（ACP），也可能是 SSE 式多行
+  function handleWsData(data) {
+    let s = data;
+    if (typeof s !== 'string') {
+      if (s instanceof ArrayBuffer) s = decoder.decode(new Uint8Array(s));
+      else if (s && s.data !== undefined) s = String(s.data);
+      else return;
+    }
+    if (!s) return;
+    const c = s.charCodeAt(0);
+    if (c === 123 || c === 91) {        // '{' / '['
+      try { consume(JSON.parse(s)); return; } catch (e) { /* 落到按行解析 */ }
+    }
+    handleLines(s);
+  }
+
+  // 把任意构造器包一层，保证之后新建的连接都能被监听到
+  function wrapWsCtor(Base) {
+    const W = function (url, protocols) {
+      const ws = protocols === undefined ? new Base(url) : new Base(url, protocols);
+      try { attachWs(ws, String(url)); } catch (e) { /* ignore */ }
+      return ws;
+    };
+    try { W.prototype = Base.prototype; } catch (e) { /* ignore */ }
+    ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'].forEach((k) => { try { W[k] = Base[k]; } catch (e) {} });
+    try { W.__wbrbWrapped = true; } catch (e) {}
+    return W;
+  }
+
+  // 真正的数据源：preload 暴露的事件桥。
+  //   __wbEventBridge(cb) → cb(channel, payload)
+  // 对话流量的 channel 前缀是 wb:conversation:，payload 形如
+  //   { conversationId, updates:[{ chunk:{ update:{ sessionUpdate, content } }, patches:[...] }] }
+  // 之前只盯 WebSocket / fetch 完全抓不到 —— 桌面端的对话根本不走渲染层的 HTTP 栈。
+  function hookEventBridge() {
+    const eb = window.__wbEventBridge;
+    if (typeof eb !== 'function' || D.bridge) return;
+    try {
+      const unsub = eb(function (channel, payload) {
+        try {
+          if (typeof channel !== 'string' || channel.indexOf('wb:conversation:') !== 0) return;
+          if (!payload || typeof payload !== 'object') return;
+          D.bridgeEvents++;
+          consume(payload, true);
+        } catch (e) { /* ignore */ }
+      });
+      if (typeof unsub === 'function') window.__wbrbUnsub = unsub;
+      D.bridge = true;
+    } catch (e) { /* ignore */ }
+  }
+
   function hookFetch() {
     if (hooked) return;
     hooked = true;
 
-    // 1) fetch（主路径：桌面端对话走 fetch + SSE）
-    window.fetch = function (input, init) {
-      const p = origFetch.apply(this, arguments);
+    // 1) fetch —— 包一层，并且守住：页面里的监控 SDK 会在我们之后重新赋值 fetch
+    const wrapFetch = (orig) => function (input, init) {
+      const p = orig.apply(this, arguments);
       try {
         const url = typeof input === 'string' ? input : (input && input.url) || '';
         if (!isApiUrl(url)) return p;
@@ -288,32 +531,62 @@
             if (!res.ok || !res.body || !looksStreaming(ct)) return;
             // 记下请求时刻，用来算 TTFT（首字延迟）
             if (S.phase !== 'streaming' || now() - S.lastDeltaAt > 1500) S.reqStart = now();
-            const clone = res.clone();
-            pump(clone.body.getReader());
+            pump(res.clone().body.getReader());
           } catch (e) { /* ignore */ }
         }).catch(() => {});
       } catch (e) { /* ignore */ }
       return p;
     };
 
-    // 2) EventSource
-    const OrigES = origES;
-    if (OrigES) {
-      const Wrapped = function (url, conf) {
-        const es = new OrigES(url, conf);
-        try {
-          if (isApiUrl(url)) es.addEventListener('message', (ev) => {
-            try { const o = JSON.parse(ev.data); consume(o); } catch (e) {}
-          });
-        } catch (e) {}
-        return es;
-      };
-      Wrapped.prototype = OrigES.prototype;
-      ['CONNECTING', 'OPEN', 'CLOSED'].forEach((k) => { try { Wrapped[k] = OrigES[k]; } catch (e) {} });
-      window.EventSource = Wrapped;
+    let curFetch = wrapFetch(origFetch || window.fetch);
+    try {
+      Object.defineProperty(window, 'fetch', {
+        configurable: true,
+        enumerable: true,
+        get() { return curFetch; },
+        set(v) {
+          curFetch = wrapFetch(typeof v === 'function' ? v : origFetch);
+          D.fetchRepatch++;
+        }
+      });
+      D.fetchPatched = true;
+    } catch (e) {
+      try { window.fetch = curFetch; D.fetchPatched = true; } catch (e2) { /* ignore */ }
     }
 
-    // 3) XHR（兜底，万一某处用 XMLHttpRequest 拉流）
+    // 2) WebSocket —— WorkBuddy 的对话流就在这条本地 ACP 通道上，这才是真正的数据源
+    if (origWS) {
+      let curWS = wrapWsCtor(origWS);
+      try {
+        Object.defineProperty(window, 'WebSocket', {
+          configurable: true,
+          get() { return curWS; },
+          set(v) {
+            curWS = (typeof v === 'function' && !v.__wbrbWrapped) ? wrapWsCtor(v) : v;
+          }
+        });
+      } catch (e) {
+        try { window.WebSocket = curWS; } catch (e2) { /* ignore */ }
+      }
+    }
+
+    // 3) EventSource（兜底）
+    if (origES) {
+      const Wrapped = function (url, conf) {
+        const es = new origES(url, conf);
+        try {
+          if (isApiUrl(url)) es.addEventListener('message', (ev) => {
+            try { consume(JSON.parse(ev.data)); } catch (e) { /* ignore */ }
+          });
+        } catch (e) { /* ignore */ }
+        return es;
+      };
+      Wrapped.prototype = origES.prototype;
+      ['CONNECTING', 'OPEN', 'CLOSED'].forEach((k) => { try { Wrapped[k] = origES[k]; } catch (e) {} });
+      try { window.EventSource = Wrapped; } catch (e) { /* ignore */ }
+    }
+
+    // 4) XHR（兜底，万一某处用 XMLHttpRequest 拉流）
     const OrigOpen = origXhrOpen;
     XMLHttpRequest.prototype.open = function (method, url) {
       try {
@@ -327,9 +600,9 @@
             const slice = txt.slice(this.__wbrbSeen);
             this.__wbrbSeen = txt.length;
             handleLines(slice);
-          } catch (e) {}
+          } catch (e) { /* ignore */ }
         });
-      } catch (e) {}
+      } catch (e) { /* ignore */ }
       return OrigOpen.apply(this, arguments);
     };
   }
@@ -372,7 +645,14 @@
     }
   }
 
-  function consume(obj) {
+  function consume(obj, strict) {
+    if (obj && typeof obj === 'object') noteShape(obj);
+    // ACP 帧走定向解析：更准，且不会被工具调用输出污染字符数
+    if (consumeAcp(obj)) return;
+    // 事件桥上的帧只认 ACP 结构。否则 promptDispatched / infoChange 里的
+    // 用户输入和会话标题会被当成模型正文，字符数直接算飞。
+    if (strict) return;
+
     const out = { texts: new Set(), usage: {}, model: '' };
     scanPayload(obj, out, 0);
     if (out.model) S.model = out.model;
@@ -394,7 +674,7 @@
       } else if (S.phase === 'idle') {
         // 有可能是历史消息的 usage（打开旧会话），只在没有 last 时采纳
         if (!S.last) {
-          const hit = S.hit, miss = S.miss || (S.prompt > S.hit ? S.prompt - S.hit : 0);
+          const hit = S.hit, miss = missOf(S);
           if (hit && hit + miss > 0) S.hitRate = hit / (hit + miss);
         }
       }
@@ -430,6 +710,12 @@
   .wb-ratebar__stale{opacity:.5}
   .wb-ratebar--color .wb-ratebar__warm{color:#b45309}
   .wb-ratebar--color .wb-ratebar__good{color:#0d9f6e}
+  /* WorkBuddy 的主题是靠 html 上的 class 切的（light/cb-light/vscode-light），
+     不是 prefers-color-scheme，所以这里优先跟着 class 走，媒体查询只作兜底 */
+  .dark .wb-ratebar--color .wb-ratebar__warm,
+  .cb-dark .wb-ratebar--color .wb-ratebar__warm{color:#fbbf24}
+  .dark .wb-ratebar--color .wb-ratebar__good,
+  .cb-dark .wb-ratebar--color .wb-ratebar__good{color:#34d399}
   @media (prefers-color-scheme:dark){
     .wb-ratebar--color .wb-ratebar__warm{color:#fbbf24}
     .wb-ratebar--color .wb-ratebar__good{color:#34d399}
@@ -494,41 +780,49 @@
 
   function findComposerRect() {
     const cands = [];
-    for (const el of document.querySelectorAll('textarea, [contenteditable="true"], [contenteditable=""]')) {
+    const sel = 'textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"]';
+    for (const el of document.querySelectorAll(sel)) {
       if (!isVisible(el)) continue;
       const r = el.getBoundingClientRect();
       if (r.width < 240 || r.height < 18) continue;
-      cands.push({ el, r, area: r.width * Math.min(r.height, 400) });
+      cands.push({ el, r });
     }
     if (!cands.length) return null;
-    // 取"最靠底部且够宽"的那个
+    // 取"最靠底部且够宽"的那个（对话页在底部，首页在中间）
     cands.sort((a, b) => (b.r.bottom - a.r.bottom) || (b.r.width - a.r.width));
-    let node = cands[0].el;
-    let best = null;
-    for (let i = 0; i < 12 && node && node !== document.body; i++) {
-      const r = node.getBoundingClientRect();
-      if (r.width > 240 && r.height > 40 && r.height < 420) best = r;
-      const st = getComputedStyle(node);
-      const radius = parseFloat(st.borderTopLeftRadius) || 0;
-      if (radius >= 8 && r.height < 420) return r; // 圆角卡片 = 输入框外壳
+    const t = cands[0];
+    const r = t.r;
+
+    // 找输入框外壳（圆角卡片），但必须限制宽度 —— 否则会退化成整块主内容区，
+    // 导致条贴到窗口最右边而不是输入框右边缘。
+    const maxW = Math.min(window.innerWidth * 0.94, r.width + 180);
+    let shell = null;
+    let node = t.el.parentElement;
+    for (let i = 0; i < 8 && node && node !== document.body; i++) {
+      const rr = node.getBoundingClientRect();
+      if (rr.width >= r.width && rr.width <= maxW && rr.height > 40 && rr.height < 420) {
+        const rad = parseFloat(getComputedStyle(node).borderTopLeftRadius) || 0;
+        if (rad >= 8) shell = rr;
+      }
       node = node.parentElement;
     }
-    return best;
+    if (shell) return shell;
+
+    // 兜底：按卡片内边距外扩输入框自身矩形
+    const pad = 12;
+    return {
+      left: r.left - pad, right: r.right + pad,
+      top: r.top - pad, bottom: r.bottom + pad,
+      width: r.width + pad * 2, height: r.height + pad * 2
+    };
   }
 
   function locate() {
     const vw = window.innerWidth, vh = window.innerHeight;
 
-    // 1) 首页：直接挂在 .wb-home-route 里，与那句提示同一行（最原生）
-    if (CFG.pos === 'auto' || CFG.pos === 'home') {
-      const home = document.querySelector('.wb-home-route');
-      if (home && isVisible(home)) {
-        const rect = home.getBoundingClientRect();
-        anchorRect = rect;
-        return { mode: 'home', rect };
-      }
-    }
-    // 2) 输入框：贴在外壳下沿、右对齐（与底部那行小字同一条基线）
+    // 只用输入框做基准。
+    // 曾经试过挂 .wb-home-route，但那个容器几乎占满整窗，量出来的矩形的右下角
+    // 就是窗口右下角，结果条贴到屏幕边、和输入框完全不对齐 —— 已废弃。
     if (CFG.pos !== 'bottom-right') {
       const cr = findComposerRect();
       if (cr && cr.width > 200) {
@@ -536,8 +830,8 @@
         return { mode: 'composer', rect: cr };
       }
     }
-    // 3) 兜底：只有在显式配置 bottom-right 时才贴窗口角
-    //    （auto 模式下找不到输入框就静默隐藏，避免在设置页/内嵌网页里乱冒出来）
+    // 兜底：只有在显式配置 bottom-right 时才贴窗口角
+    // （auto 模式下找不到输入框就静默隐藏，避免在设置页/内嵌网页里乱冒出来）
     if (CFG.pos !== 'bottom-right') return null;
     anchorRect = null;
     return {
@@ -555,12 +849,16 @@
       root.style.right = Math.max(14, window.innerWidth - loc.rect.right + 18) + 'px';
       root.style.left = 'auto';
     } else if (loc.mode === 'composer') {
-      // 贴在输入框下沿之外、与右边缘对齐 —— 落在底部那句提示所在的那一行
+      // 横向始终右对齐输入框（落在内容列内，不贴窗口边）
       const r = loc.rect;
-      const bottom = Math.max(4, window.innerHeight - r.bottom - 13);
+      const right = Math.max(14, window.innerWidth - r.right + 4);
+      const below = window.innerHeight - r.bottom;   // 输入框下沿到窗口底还剩多少
+      // 首页：输入框悬在中间，条落到底部那一行（与"内容由 AI 生成"同基线）；
+      // 对话页：输入框贴底，条贴着它下沿，避免压到输入框里的工具栏。
+      const bottom = below > 120 ? 6 : Math.max(4, below - 13);
       root.style.top = 'auto';
       root.style.bottom = bottom + 'px';
-      root.style.right = Math.max(14, window.innerWidth - r.right + 4) + 'px';
+      root.style.right = right + 'px';
       root.style.left = 'auto';
     } else {
       root.style.top = 'auto';
@@ -627,7 +925,7 @@
     const wrapCache = root.querySelector('[data-k="cachewrap"]');
     const sep1 = root.querySelector('[data-k="sep1"]');
     if (CFG.showCache && hitRate !== null && hitRate > 0) {
-      elCache.textContent = Math.round(hitRate * 100) + '%';
+      elCache.textContent = Math.floor(hitRate * 100 + 1e-6) + '%';
       elCache.classList.toggle('wb-ratebar__stale', staleCache);
       elCache.classList.toggle('wb-ratebar__good', !staleCache && hitRate >= 0.85);
       elCache.classList.toggle('wb-ratebar__warm', !staleCache && hitRate < 0.5);
@@ -666,7 +964,7 @@
     // 原生 tooltip（多行）
     const lines = [
       '速率 ' + (streaming ? '（生成中）' : '（上一轮）') + '：' + tps.toFixed(1) + ' tok/s',
-      '缓存命中：' + (hitRate === null ? '未知' : Math.round(hitRate * 100) + '%'
+      '缓存命中：' + (hitRate === null ? '未知' : Math.floor(hitRate * 100 + 1e-6) + '%'
         + '（命中 ' + fmtTokens(S.hit) + ' / 未命中 ' + fmtTokens(S.miss || (S.prompt - S.hit)) + '）'),
       '上行 ' + fmtTokens(prompt) + ' tok · 下行 ' + fmtTokens(completion) + ' tok',
       '首字 ' + (ttft ? (ttft / 1000).toFixed(2) + 's' : '—') + ' · 本轮 ' +
@@ -682,6 +980,10 @@
 
   function loop() {
     const t = now();
+    // preload 的事件桥万一还没挂上，这里自动补（document_start 注入时可能早于它）
+    if (!D.bridge && typeof window.__wbEventBridge === 'function') {
+      try { hookEventBridge(); } catch (e) { /* ignore */ }
+    }
     // 生成中 20Hz，空闲 2Hz
     const interval = S.phase === 'streaming' ? 50 : 500;
     if (t - lastPaint >= interval) {
@@ -706,8 +1008,18 @@
     if (st) st.remove();
     root = null; host = null;
     hooked = false;
+    D.bridge = false;
+    try { if (typeof window.__wbrbUnsub === 'function') window.__wbrbUnsub(); } catch (e) {}
+    window.__wbrbUnsub = null;
     // 彻底还原被 hook 的原生接口，避免重复注入后层层套娃
-    try { window.fetch = origFetch; } catch (e) {}
+    // （注意必须用 defineProperty 覆盖数据属性，否则会被 setter 守卫再包一层）
+    const restore = (name, val) => {
+      try {
+        Object.defineProperty(window, name, { configurable: true, writable: true, enumerable: true, value: val });
+      } catch (e) { /* ignore */ }
+    };
+    restore('fetch', origFetch);
+    restore('WebSocket', origWS);
     try { if (origES) window.EventSource = origES; } catch (e) {}
     try { XMLHttpRequest.prototype.open = origXhrOpen; } catch (e) {}
   }
@@ -720,6 +1032,12 @@
   function boot() {
     try {
       hookFetch();
+      hookEventBridge();
+      if (!document.body) {
+        // 从 document_start 注入时 body 还不存在，等 DOM 就绪再挂视图（采集先跑起来）
+        document.addEventListener('DOMContentLoaded', () => { try { boot(); } catch (e) { /* ignore */ } }, { once: true });
+        return;
+      }
       build();
       window.addEventListener('resize', onResize);
       document.addEventListener('scroll', onResize, true);
@@ -736,12 +1054,19 @@
   // 对外接口（调试用）
   window.__wbRateBar = {
     version: VERSION,
+    build: BUILD,
     get state() { return JSON.parse(JSON.stringify({
       phase: S.phase, chars: S.chars, liveTps: S.liveTps, calib,
       prompt: S.prompt, completion: S.completion, hit: S.hit, miss: S.miss,
       hitRate: S.hitRate, ttft: S.ttft, model: S.model,
       last: S.last, sessTurns: S.sessTurns, sessTokens: S.sessTokens,
-      mounted: !!root, cfg: CFG
+      mounted: !!root, cfg: CFG,
+      diag: {
+        fetchPatched: D.fetchPatched, fetchRepatch: D.fetchRepatch,
+        ws: D.ws, wsMsg: D.wsMsg, wsUrls: D.wsUrls.slice(),
+        bridge: D.bridge, bridgeEvents: D.bridgeEvents, lastUsage: D.lastUsage,
+        acpFrames: D.acpFrames, shapes: D.shapes.slice(), updates: D.updates.slice()
+      }
     })); },
     cfg: (patch) => {
       CFG = Object.assign({}, CFG, patch || {});
@@ -749,8 +1074,13 @@
       paint(true);
       return CFG;
     },
-    // 手动喂 SSE 文本（自测/调试用）
-    feed: (text) => { handleLines(text); paint(true); return S.chars; },
+    // 手动喂数据（自测/调试用）：字符串按 SSE/NDJSON 解析，对象直接走 ACP 解析
+    feed: (x) => {
+      if (x && typeof x === 'object') consume(x);
+      else handleLines(String(x));
+      paint(true);
+      return S.chars;
+    },
     remount, destroy
   };
 
