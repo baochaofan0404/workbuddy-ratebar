@@ -14,13 +14,15 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.2.0';
   // 构建指纹：由 agent.mjs 注入时替换成源码 hash。
   // 这样只要源码有任何改动，页面里的旧实例就会被自动替换，不用手动升版本号。
   const BUILD = '__WBRB_BUILD__';
   const TAG = '[wb-ratebar]';
   const STORE_KEY = 'wb-ratebar:cfg';
   const CAL_KEY = 'wb-ratebar:calib';
+  const SESS_KEY = 'wb-ratebar:sess';   // 每个会话的累计账（换会话/重启后能接上）
+  const LASTCONV_KEY = 'wb-ratebar:lastconv'; // 最后活跃的会话 id（重启后据此恢复展示）
 
   // 同版本同构建已注入 → 只重新挂载，不重复 hook
   if (window.__wbRateBar && window.__wbRateBar.version === VERSION && window.__wbRateBar.build === BUILD) {
@@ -71,8 +73,17 @@
     endedAt: 0,           // 上一轮收尾时刻（防止尾巴增量开新轮）
     // 上一轮快照（空闲时展示）
     last: null,
-    // 会话累计
-    sessTurns: 0, sessHitTurns: 0, sessTokens: 0
+    // 会话累计（跨轮；换会话即归零/换成本会话自己的账）
+    // 速率口径按"会话"算：本轮生成 token / 本次会话所有轮次的生成耗时之和。
+    // 这样第一条消息就是那一轮的速率，聊到第 10 轮就是这 10 轮的算术平均。
+    sessId: '',
+    sessTurns: 0, sessHitTurns: 0, sessTokens: 0,
+    sessOut: 0,      // 会话内累计输出 token
+    sessGenMs: 0,    // 会话内累计生成时长（首字→末字，不含排队/思考停顿）
+    sessIn: 0,       // 会话内累计输入 token
+    sessHit: 0, sessMiss: 0,
+    sessSnap: null,  // 本会话的上一轮快照（按会话各存一份，切走再切回来还能显示）
+    sessF0: '', sessFn: ''   // 会话首轮/末轮的用量指纹（用来识别历史回放）
   };
 
   // 字符→token 的标定系数：每轮拿到权威 usage 后回填，减少估算误差
@@ -80,6 +91,122 @@
     const v = Number(localStorage.getItem(CAL_KEY));
     return Number.isFinite(v) && v > 0.05 && v < 3 ? v : 0.62; // 0.62 tok/字 ≈ 中文 1.7 字/token
   })();
+
+  /* ------------------------------------------------------------ 会话账本 */
+  // 速率是"会话级"指标：同一个会话里所有轮次的输出 token 总量 / 生成耗时总量。
+  // 换会话（conversationId 变了）就换一本账，新会话从 0 开始。
+  // 顺便按 conversationId 落盘，切回旧会话时能立刻显示它自己的均值。
+
+  let sessMap = (() => {
+    try {
+      const o = JSON.parse(localStorage.getItem(SESS_KEY) || '{}');
+      return o && typeof o === 'object' ? o : {};
+    } catch (e) { return {}; }
+  })();
+
+  function saveSessMap() {
+    try { localStorage.setItem(SESS_KEY, JSON.stringify(sessMap)); } catch (e) { /* ignore */ }
+  }
+
+  function flushSession() {
+    if (!S.sessId) return;
+    const snap = S.sessSnap;
+    sessMap[S.sessId] = {
+      out: S.sessOut, gen: S.sessGenMs, turns: S.sessTurns,
+      in: S.sessIn, hit: S.sessHit, miss: S.sessMiss, at: Date.now(),
+      f0: S.sessF0, fn: S.sessFn,
+      snap: snap ? {
+        turnTps: snap.turnTps, sessTps: snap.sessTps, tps: snap.tps,
+        tokens: snap.tokens, ttft: snap.ttft, dur: snap.dur,
+        prompt: snap.prompt, completion: snap.completion,
+        hit: snap.hit, miss: snap.miss, rate: snap.rate, at: snap.at
+      } : null
+    };
+    try { localStorage.setItem(LASTCONV_KEY, S.sessId); } catch (e) { /* ignore */ }
+    const keys = Object.keys(sessMap);
+    if (keys.length > 40) {
+      keys.sort((a, b) => ((sessMap[b] && sessMap[b].at) || 0) - ((sessMap[a] && sessMap[a].at) || 0));
+      for (const k of keys.slice(40)) delete sessMap[k];
+    }
+    saveSessMap();
+  }
+
+  // 重启/重载后的恢复：把最后活跃会话的账和上一轮快照接回来，
+  // 免得刚开应用那会儿条是空的（这也是之前"重启后啥都没显示"的一半原因）。
+  function restoreLastSession() {
+    let id = '';
+    try { id = localStorage.getItem(LASTCONV_KEY) || ''; } catch (e) { /* ignore */ }
+    const r = id ? sessMap[id] : null;
+    if (!r || !(Number(r.turns) > 0)) return;
+    if (Date.now() - (Number(r.at) || 0) > 12 * 3600 * 1000) return;   // 超过 12h 就不拿旧数字充数
+    S.sessId = id;
+    S.sessOut = Number(r.out) || 0;
+    S.sessGenMs = Number(r.gen) || 0;
+    S.sessTurns = Number(r.turns) || 0;
+    S.sessIn = Number(r.in) || 0;
+    S.sessHit = Number(r.hit) || 0;
+    S.sessMiss = Number(r.miss) || 0;
+    S.sessF0 = r.f0 || ''; S.sessFn = r.fn || '';
+    const sessTps = S.sessGenMs > 120 ? S.sessOut / (S.sessGenMs / 1000) : 0;
+    // 没有最后一轮快照时，用会话账本合成一条，至少让条上有数可显示
+    S.sessSnap = r.snap ? Object.assign({}, r.snap, { sessTps, restored: true }) : {
+      tps: sessTps, turnTps: sessTps, sessTps,
+      tokens: 0, ttft: 0, dur: 0, prompt: 0, completion: 0,
+      hit: S.sessHit, miss: S.sessMiss,
+      rate: (S.sessHit > 0 && S.sessHit + S.sessMiss > 0) ? S.sessHit / (S.sessHit + S.sessMiss) : null,
+      at: Number(r.at) || Date.now(), restored: true
+    };
+    S.last = Object.assign({}, S.sessSnap);
+  }
+
+  // 切到某个会话：先存旧账，再读新账；属于别的会话的"上一轮"快照要清掉
+  function bindSession(id) {
+    if (!id || typeof id !== 'string' || S.sessId === id) return;
+    flushSession();
+    S.sessId = id;
+    const r = sessMap[id] || {};
+    S.sessOut = Number(r.out) || 0;
+    S.sessGenMs = Number(r.gen) || 0;
+    S.sessTurns = Number(r.turns) || 0;
+    S.sessIn = Number(r.in) || 0;
+    S.sessHit = Number(r.hit) || 0;
+    S.sessMiss = Number(r.miss) || 0;
+    S.sessF0 = r.f0 || ''; S.sessFn = r.fn || '';
+    S.sessSnap = r.snap ? Object.assign({}, r.snap) : null;
+    S.last = S.sessSnap ? Object.assign({}, S.sessSnap) : null;
+    lastPaint = 0;
+    if (!D.convIds.includes(id) && D.convIds.length < 5) D.convIds.push(id.slice(0, 8));
+  }
+
+  // 会话均值：已完成的轮次 + 正在生成这一轮的实时增量
+  function curTurnTokens() {
+    if (S.completion > 0) return S.completion;
+    return S.chars * calib;
+  }
+
+  function sessionAvgTps() {
+    let out = S.sessOut, genMs = S.sessGenMs;
+    if (S.phase === 'streaming') {
+      out += curTurnTokens();
+      genMs += Math.max(0, (S.lastDeltaAt || now()) - (S.firstTokenAt || S.turnStart));
+    }
+    if (genMs < 120) return S.sessOut > 0 ? 0 : 0;
+    return out / (genMs / 1000);
+  }
+
+  // 本轮内已生成 token / 本轮已生成时长（工具提示里展示，不做滑窗）
+  function turnTps() {
+    if (S.phase !== 'streaming') return S.last ? S.last.turnTps || S.last.tps : 0;
+    const gen = Math.max(0.35, ((S.lastDeltaAt || now()) - (S.firstTokenAt || S.turnStart)) / 1000);
+    return curTurnTokens() / gen;
+  }
+
+  // 会话级缓存命中率：命中 token 总量 / 命中+未命中总量
+  function sessionCacheRate() {
+    const hit = S.sessHit, miss = S.sessMiss;
+    if (!(hit > 0) || hit + miss <= 0) return null;
+    return hit / (hit + miss);
+  }
 
   /* ---------------------------------------------------------------- 工具 */
 
@@ -384,14 +511,39 @@
     const hit = S.hit, miss = S.miss !== undefined && S.miss > 0 ? S.miss
       : (S.prompt > S.hit ? S.prompt - S.hit : 0);
     const rate = (hit > 0 && hit + miss > 0) ? hit / (hit + miss) : null;
+    const fp = (S.prompt || 0) + ':' + (S.completion || 0) + ':' + hit + ':' + miss;
+
+    // 页面重载后渲染层会把整个会话的历史帧重放一遍。重放的第一个"收尾轮"必然
+    // 与本会话历史上第一轮的指纹一致 —— 以此判定"这是回放"，把账本重建而不是叠加。
+    // 每次页面加载只允许重置一次，避免真的连发两条相同消息时误伤。
+    if (D.firstFinalize) {
+      D.firstFinalize = false;
+      const rec = sessMap[S.sessId];
+      if (rec && (Number(rec.turns) > 0) && rec.f0 && rec.f0 === fp) {
+        S.sessOut = 0; S.sessGenMs = 0; S.sessTurns = 0;
+        S.sessIn = 0; S.sessHit = 0; S.sessMiss = 0;
+      }
+    }
 
     S.hitRate = rate;
     S.sessTurns++;
+    S.sessF0 = S.sessF0 || fp;
+    S.sessFn = fp;
     if (rate !== null && rate > 0.5) S.sessHitTurns++;
     S.sessTokens += (S.prompt || 0) + (S.completion || 0);
+    // 会话累计：输出 token 与"真正在生成"的耗时（首字→末字）。
+    // 不含首字前排队、也不含工具调用的空档，否则会话越聊均值会被拉得越低。
+    S.sessOut += tokens;
+    S.sessGenMs += genDur * 1000;
+    S.sessIn += S.prompt || 0;
+    S.sessHit += hit;
+    S.sessMiss += miss;
 
     S.last = {
       tps: tokens / genDur,
+      turnTps: tokens / genDur,
+      sessTps: S.sessGenMs > 120 ? S.sessOut / (S.sessGenMs / 1000) : tokens / genDur,
+      sessTurns: S.sessTurns,
       tokens: Math.round(tokens),
       ttft: S.ttft,
       dur,
@@ -402,6 +554,8 @@
       at: Date.now()
     };
     S.liveTps = S.last.tps;
+    S.sessSnap = Object.assign({}, S.last);
+    flushSession();      // 必须在 S.last 就位之后，落盘的快照才有内容
   }
 
   /* ------------------------------------------------------------ fetch hook */
@@ -414,7 +568,7 @@
   const origXhrOpen = XMLHttpRequest.prototype.open;
 
   // 自检计数器（诊断时能一眼看出到底挂没挂上）
-  const D = { fetchPatched: false, fetchRepatch: 0, ws: 0, wsMsg: 0, wsUrls: [], acpFrames: 0, bridge: false, bridgeEvents: 0, lastUsage: '', shapes: [], updates: [] };
+  const D = { fetchPatched: false, fetchRepatch: 0, ws: 0, wsMsg: 0, wsUrls: [], acpFrames: 0, bridge: false, bridgeEvents: 0, lastUsage: '', shapes: [], updates: [], convIds: [], firstFinalize: true };
 
   // 只记"帧的结构"（键名/方法名/是否有 update 或 usage），不记内容，避免把对话文本留在诊断里
   function noteShape(obj) {
@@ -507,6 +661,8 @@
           if (typeof channel !== 'string' || channel.indexOf('wb:conversation:') !== 0) return;
           if (!payload || typeof payload !== 'object') return;
           D.bridgeEvents++;
+          // 会话边界：conversationId 变了就是另一本账（新会话、或切到别的历史会话）
+          if (typeof payload.conversationId === 'string') bindSession(payload.conversationId);
           consume(payload, true);
         } catch (e) { /* ignore */ }
       });
@@ -737,6 +893,7 @@
     root.title = 'WorkBuddy 速率条';
     root.innerHTML = [
       '<span class="wb-ratebar__seg"><i class="wb-ratebar__dot"></i>',
+      '<span data-k="label" class="wb-ratebar__unit">均速</span>',
       '<span class="wb-ratebar__num" data-k="rate">—</span>',
       '<span data-k="unit" class="wb-ratebar__unit">tok/s</span></span>',
       '<span class="wb-ratebar__sep" data-k="sep1">·</span>',
@@ -887,41 +1044,25 @@
     root.classList.toggle('wb-ratebar--color', !!CFG.colorize);
     root.classList.toggle('wb-ratebar--idle', !streaming);
 
-    // 速率
+    // 速率：会话级平均（DSH 同口径），不是滑窗瞬时值
     let tps = 0, ttft = 0, hitRate = null, prompt = 0, completion = 0;
     if (streaming) {
-      // 实时速率 = 最近 1.2s 窗口内的 token / 窗口时长
-      // （用"自本轮开始"求平均在开头会飙出几百 tok/s 的假峰值，滑窗更接近真实解码速度）
-      const t = now();
-      const win = 1200;
-      while (S.recent.length && t - S.recent[0].t > win) S.recent.shift();
-      let sum = 0;
-      for (const x of S.recent) sum += x.tok;
-      const span = S.recent.length ? Math.max(0.45, (t - S.recent[0].t) / 1000) : 1;
-      let raw = sum / span;
-      if (S.completion > 0) {
-        // 拿到权威 completion 上限后，避免估算飘高
-        const gen = Math.max(0.3, (t - (S.firstTokenAt || S.turnStart)) / 1000);
-        raw = Math.min(raw, (S.completion / gen) * 1.6);
-      }
-      S.liveTps = S.liveTps ? S.liveTps * 0.65 + raw * 0.35 : raw;
-      tps = S.liveTps;
+      tps = sessionAvgTps();
       ttft = S.ttft;
-      const miss = S.miss || (S.prompt > S.hit ? S.prompt - S.hit : 0);
-      hitRate = (S.hit > 0 && S.hit + miss > 0) ? S.hit / (S.hit + miss) : null;
+      hitRate = sessionCacheRate();
       prompt = S.prompt; completion = S.completion || S.chars * calib;
     } else if (shown) {
-      tps = shown.tps; ttft = shown.ttft; hitRate = shown.rate;
+      tps = shown.sessTps || shown.tps;
+      ttft = shown.ttft;
+      hitRate = sessionCacheRate();
       prompt = shown.prompt; completion = shown.completion;
     }
+    if (!(tps > 0) && shown) tps = shown.sessTps || shown.tps;
 
     elRate.textContent = tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
 
-    // 缓存命中率
+    // 缓存命中率：同样是会话累计（命中 / (命中+未命中)）
     let staleCache = false;
-    if (hitRate === null && streaming && S.last && S.last.rate) {
-      hitRate = S.last.rate; staleCache = true;   // 本轮 usage 还没到，先挂着上一轮
-    }
     const wrapCache = root.querySelector('[data-k="cachewrap"]');
     const sep1 = root.querySelector('[data-k="sep1"]');
     if (CFG.showCache && hitRate !== null && hitRate > 0) {
@@ -962,12 +1103,18 @@
     }
 
     // 原生 tooltip（多行）
+    const sessTurns = S.sessTurns + (streaming ? 1 : 0);
+    const sessAvg = tps;
+    const tt = turnTps();
     const lines = [
-      '速率 ' + (streaming ? '（生成中）' : '（上一轮）') + '：' + tps.toFixed(1) + ' tok/s',
+      '会话均速：' + sessAvg.toFixed(1) + ' tok/s（本次会话 ' + sessTurns + ' 轮累计）',
+      '本轮：' + (tt ? tt.toFixed(1) + ' tok/s' : '—') +
+        (S.last && !streaming ? ' · 上一轮 ' + (S.last.turnTps || S.last.tps).toFixed(1) + ' tok/s' : ''),
       '缓存命中：' + (hitRate === null ? '未知' : Math.floor(hitRate * 100 + 1e-6) + '%'
-        + '（命中 ' + fmtTokens(S.hit) + ' / 未命中 ' + fmtTokens(S.miss || (S.prompt - S.hit)) + '）'),
-      '上行 ' + fmtTokens(prompt) + ' tok · 下行 ' + fmtTokens(completion) + ' tok',
-      '首字 ' + (ttft ? (ttft / 1000).toFixed(2) + 's' : '—') + ' · 本轮 ' +
+        + '（命中 ' + fmtTokens(S.sessHit) + ' / 未命中 ' + fmtTokens(S.sessMiss) + '，会话累计）'),
+      '会话累计：输出 ' + fmtTokens(S.sessOut) + ' tok · 生成 ' + (S.sessGenMs / 1000).toFixed(1) + 's',
+      '本轮：上行 ' + fmtTokens(prompt) + ' tok · 下行 ' + fmtTokens(completion) + ' tok',
+      '首字 ' + (ttft ? (ttft / 1000).toFixed(2) + 's' : '—') + ' · 本轮耗时 ' +
         (streaming ? ((now() - S.turnStart) / 1000).toFixed(1) : (shown ? shown.dur.toFixed(1) : '—')) + 's',
       S.model ? '模型 ' + S.model : '',
       '',
@@ -1033,6 +1180,8 @@
     try {
       hookFetch();
       hookEventBridge();
+      D.firstFinalize = true;   // 本次页面加载的第一次收尾，用来识别历史回放
+      restoreLastSession();
       if (!document.body) {
         // 从 document_start 注入时 body 还不存在，等 DOM 就绪再挂视图（采集先跑起来）
         document.addEventListener('DOMContentLoaded', () => { try { boot(); } catch (e) { /* ignore */ } }, { once: true });
@@ -1060,6 +1209,10 @@
       prompt: S.prompt, completion: S.completion, hit: S.hit, miss: S.miss,
       hitRate: S.hitRate, ttft: S.ttft, model: S.model,
       last: S.last, sessTurns: S.sessTurns, sessTokens: S.sessTokens,
+      sess: {
+        id: S.sessId, out: S.sessOut, genMs: S.sessGenMs, inTok: S.sessIn,
+        hit: S.sessHit, miss: S.sessMiss, avgTps: sessionAvgTps(), turnTps: turnTps()
+      },
       mounted: !!root, cfg: CFG,
       diag: {
         fetchPatched: D.fetchPatched, fetchRepatch: D.fetchRepatch,

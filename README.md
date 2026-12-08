@@ -1,10 +1,10 @@
 # WorkBuddy RateBar
 
-在 WorkBuddy 客户端**输入框下沿那一行**显示实时 **tok/s** 与 **prompt 缓存命中率**的速率条。
+在 WorkBuddy 客户端**输入框下沿那一行**显示**本次会话的整体平均 tok/s** 与 **prompt 缓存命中率**。
 不改安装包、不改签名，视觉上完全借用应用自己的 design token，深浅色自动跟随。
 
 ```
-内容由 AI 生成，请核实重要信息        6.2 tok/s  缓存 87%
+内容由 AI 生成，请核实重要信息        均速 39.7 tok/s  缓存 93%
 ```
 
 真实运行截图（对话页，条贴在输入框卡片下沿、右对齐同一个内容列）：
@@ -23,8 +23,8 @@
 
 | 段 | 含义 | 来源 |
 |---|---|---|
-| `39.7 tok/s` | 实时解码速率，最近 1.2s 滑动窗口；一轮结束后变成该轮精确均值 | 事件桥增量 + `outputTokens` |
-| `缓存 93%` | prompt 缓存命中率 = `hit / (hit + miss)` | 服务端 `prompt_cache_hit_tokens` |
+| `均速 39.7 tok/s` | **本次会话的整体平均**：会话内所有轮次的输出 token 总量 ÷ 生成耗时总量。第一轮就是那一轮的速度，第 10 轮就是这 10 轮的算术平均；新会话从零开始计 | 事件桥增量 + `outputTokens` |
+| `缓存 93%` | prompt 缓存命中率 = `hit / (hit + miss)`，同样按会话累计 | 服务端 `prompt_cache_hit_tokens` |
 | `↑24.8k ↓386` | 本轮上行 / 下行 token（点击显示） | usage |
 | `首字 3.1s` | TTFT，从请求发出到首个 token | 时间戳相减 |
 
@@ -170,8 +170,20 @@ patch.usage = { inputTokens: 33616, outputTokens: 2, contextWindow: 300000,
   一旦让通用扫描器过一遍，用户的话就被当成模型输出计数了（我一开始速度虚高就是这么来的）。
   所以事件桥上的帧**只认 ACP 结构**，认不出来就丢弃。
 
-**速率算法**：不用「本轮累计 / 总时长」（开头会飙出假峰值），用最近 1.2s 滑动窗口；
-拿到权威 `outputTokens` 后回填「字符 → token」的标定系数，让估算越来越准。
+**速率算法（会话口径）**：`会话均速 = 会话内累计输出 token / 会话内累计生成耗时`。
+生成耗时只算「首字 → 末字」这一段，不含首字前的排队、也不含工具调用的空档，
+否则会话越聊、均值会被这些空白时间越拉越低。流式过程中分子分母同时增长，所以数字是连续变化的，
+一轮结束落到精确值；换 `conversationId` 就换一本账。
+
+一开始版本用的是「最近 1.2s 滑动窗口」，看着像是"实时速度"，但它跟一次请求的实际吞吐对不上，
+用起来会觉得数字乱跳。改成会话累计后就是 DSH / Claude Code 那种"这次对话跑多快"的读数。
+
+**不重复计数**：页面重载后渲染层会把会话历史帧重放一遍。如果直接累加，每刷新一次数字就翻一倍。
+所以用「首轮指纹」（`prompt:completion:hit:miss`）识别回放：本次加载的第一轮若命中账本里记的首轮指纹，
+就说明是回放，账本重建而非叠加。账本按 `conversationId` 落在 `localStorage`，
+重启后能把上次会话的均值直接接上，不会一开应用就是空条。
+
+拿到权威 `outputTokens` 后还会回填「字符 → token」的标定系数，让流式过程中的估算越来越准。
 
 **缓存命中率** = `hit / (hit + miss)`，且**只认服务端回报的数字**。没回报就隐藏这一段，绝不瞎猜。
 显示时向下取整（99.5% 显示 99%），避免"四舍五入成 100%"造成误解。
@@ -237,6 +249,9 @@ node tools/shot-page.mjs out.png --clip x,y,w,h --scale 2          # 截图（�
 - **只有 tok/s 没有缓存**：`state.diag.lastUsage` 里有没有 `prompt_cache_hit_tokens`？
   有却没显示，说明字段名没被 `findUsage` 认出来，照着实际键名往 `USAGE_RULES` 里补一条。
   没有，就是这轮服务端确实没回报，属于正常。
+- **会话均速看着偏低**：`node agent.mjs --eval "JSON.stringify(window.__wbRateBar.state.sess)"`，
+  看 `genMs`（累计生成耗时）与 `out`（累计输出 token）。`out/genMs` 就是显示值，
+  怀疑被"思考停顿"算进耗时，就看 `turnTps` 与 `avgTps` 差多少。
 - **速率明显偏高**：看 `state.chars`。如果一轮正文只有几百字而 chars 上千，说明有非正文内容混进来了，
   检查 `state.diag.updates` 里是不是混进了 `promptDispatched` 之类的帧。
 - **条定位不对**（composer 没认出来）：执行
@@ -247,8 +262,8 @@ node tools/shot-page.mjs out.png --clip x,y,w,h --scale 2          # 截图（�
 
 - `--remote-debugging-port` 绑在 `127.0.0.1`，但**本机任何进程都能连上去控制这个客户端**。
   这是 CDP 的固有属性，不是本项目引入的问题。介意的话：`node setup.mjs --uninstall` 彻底关掉。
-- 速率是**观测值**：优先用服务端 `outputTokens`，拿不到时按字符数估算，所以流式过程中是近似，
-  一轮结束后会跳成精确值。
+- 速率是**观测值**：优先用服务端 `outputTokens`，拿不到时按字符数估算。所以流式过程中会话均速是近似的，
+  一轮结束（usage 到达）后落到精确值。
 - 缓存命中率**完全依赖服务端回报**（`prompt_cache_hit_tokens` 或 `details.promptCacheHitTokens`）。
   新会话的第一次请求通常命中为 0，这是正常的；不回报就隐藏这一段。
 - 依赖 WorkBuddy 的私有事件桥（`__wbEventBridge`）与帧字段名，
@@ -259,6 +274,7 @@ node tools/shot-page.mjs out.png --clip x,y,w,h --scale 2          # 截图（�
 
 ```
 inject.js          渲染进程里跑的脚本（采集 + 渲染速率条）
+tools/test-session.mjs  会话均速口径自测（隔离，不碰正在用的会话）
 agent.mjs          CDP 注入守护（前置脚本 + 长连接，热更脚本）
 setup.mjs          安装/卸载（环境变量 + 开机自启；--shim 兜底接管快捷方式）
 guard.vbs          登录自启入口（无窗口拉起守护）
