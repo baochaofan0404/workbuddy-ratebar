@@ -94,10 +94,9 @@ Function FindVersionDir()
 End Function
 
 Function FindNode()
-  Dim candidates, i, p
+  Dim candidates, i, p, vroot, sub_
   candidates = Array( _
     sh.ExpandEnvironmentStrings("%ProgramFiles%\nodejs\node.exe"), _
-    sh.ExpandEnvironmentStrings("%USERPROFILE%\.workbuddy\binaries\node\versions\22.23.4-6\node.exe"), _
     sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\nodejs\node.exe") _
   )
   FindNode = ""
@@ -107,6 +106,18 @@ Function FindNode()
       Exit Function
     End If
   Next
+
+  ' WorkBuddy ships its own node build; scan the version folders
+  vroot = sh.ExpandEnvironmentStrings("%USERPROFILE%") & "\.workbuddy\binaries\node\versions"
+  If fso.FolderExists(vroot) Then
+    For Each sub_ In fso.GetFolder(vroot).SubFolders
+      If fso.FileExists(sub_.Path & "\node.exe") Then
+        FindNode = sub_.Path & "\node.exe"
+        Exit Function
+      End If
+    Next
+  End If
+
   ' last resort: walk PATH
   On Error Resume Next
   Dim parts, q
